@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/n0ctx/execscope/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/n0ctx/execscope/main/scripts/install.sh | bash -s -- --version 0.2.0 --prefix /usr/local/bin
 ```
 
-Or unpack the archive for your OS and architecture, then put `execscope` (`execscope.exe` on Windows) in a directory on PATH. Verify the adjacent SHA-256 checksum before use. On macOS/Linux: `shasum -a 256 -c <archive>.sha256`; on PowerShell: `Get-FileHash -Algorithm SHA256 <archive>` and compare the hash. The binary does not require Rust, Python, Node.js, or an MCP package. Linux GNU builds require a compatible system glibc; the release workflow uses Ubuntu 22.04. Windows targets x64 on a release with `IsWow64Process2` (Windows 10 version 1709 or newer). macOS artifacts are not signed or notarized; follow your machine's policy for local unsigned software.
+Or unpack the archive for your OS and architecture, then put `execscope` (`execscope.exe` on Windows) in a directory on PATH. Verify the adjacent SHA-256 checksum before use. On macOS/Linux: `shasum -a 256 -c <archive>.sha256`; on PowerShell: `Get-FileHash -Algorithm SHA256 <archive>` and compare the hash. The binary does not require Rust, Python, Node.js, or an MCP package. Linux GNU builds require a compatible system glibc; the 0.2.0 Linux archives were built on Ubuntu 22.04. Windows targets x64 on a release with `IsWow64Process2` (Windows 10 version 1709 or newer). macOS artifacts are not signed or notarized; follow your machine's policy for local unsigned software.
 
 ```sh
 execscope
@@ -182,7 +182,7 @@ For version managers, ExecScope reads static selectors and installed paths inste
 
 ## Build, test, and package
 
-The CI toolchain is Rust 1.100.0. From the repository root:
+The project builds and tests with Rust 1.100.0. From the repository root:
 
 ```sh
 cargo fmt --all -- --check
@@ -195,4 +195,4 @@ python3 tests/token_calibration.py target/release/execscope   # needs tiktoken
 python3 scripts/package.py aarch64-apple-darwin --binary target/release/execscope
 ```
 
-The independent Python client tests the actual binary on both MCP lifecycles. The optional developer dependency `tiktoken` counts `o200k_base` tokens for the benchmark. A live network smoke test can be run explicitly with `execscope inspect --scope network --detail full`. The release workflow targets five native runner families. It packages the binary, this guide, dependency notices and a separate checksum. Running the workflow requires Actions to be enabled; the public repository has not run hosted CI. A successful local build does not publish a release. See the [verification record](docs/verification.md), the [0.2 follow-up](docs/verification-0.2.md) and the [0.3 harness record](docs/verification-0.3.md) for the tests actually run.
+The independent Python client tests the actual binary on both MCP lifecycles. The optional developer dependency `tiktoken` counts `o200k_base` tokens for the benchmark. A live network smoke test can be run explicitly with `execscope inspect --scope network --detail full`. The repository has no CI, and releases are made by hand. After bumping the version in `Cargo.toml`, run the checks above and `cargo build --locked --release --target <target>` on a native host for each of the five targets (`x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), then run `scripts/package.py <target>`, which packs the binary, this guide, dependency notices and a separate checksum into `dist/`. Collect the ten files in one directory, check them with `sha256sum --check --strict -- *.sha256`, push a `v<x.y.z>` tag, and run `gh release create v<x.y.z> --verify-tag --generate-notes -- *`. See the [verification record](docs/verification.md), the [0.2 follow-up](docs/verification-0.2.md) and the [0.3 harness record](docs/verification-0.3.md) for the tests actually run.
