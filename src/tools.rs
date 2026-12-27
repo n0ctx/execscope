@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::task::JoinSet;
 
-const PROBE_LIMIT: Duration = Duration::from_millis(if cfg!(windows) { 750 } else { 300 });
+const PROBE_LIMIT: Duration = Duration::from_millis(750);
 const CACHE_LIMIT: usize = 128;
 
 type ProbeKey = (&'static str, PathBuf, PathBuf, Stamp);
@@ -562,8 +562,9 @@ fn assess(version: Option<&str>, constraints: &[&Requirement]) -> (Comparison, O
             Comparison::Unverified
         } else {
             let syntax = match req.source {
-                "package.json:engines" => versions::Syntax::Npm,
+                "package.json:engines" | "package.json:devEngines" => versions::Syntax::Npm,
                 "pyproject.toml:requires-python" => versions::Syntax::Python,
+                "pyproject.toml:poetry" => versions::Syntax::Poetry,
                 _ => versions::Syntax::Pin,
             };
             versions::compare(version, Some(&req.value), syntax)
@@ -669,6 +670,138 @@ mod tests {
         assert_eq!(
             relevant(None, false, false, true, &requires),
             ["node", "uv", "git", "python"]
+        );
+    }
+
+    /// From manifest text to verdict. A declaration that is read wrongly or not at all
+    /// shows up here as `NoConstraint`, which a verified tool would turn into `ready`.
+    #[test]
+    fn every_declaration_reaches_the_verdict() {
+        use Comparison::{Match, Mismatch, Unverified};
+        let node = [
+            (
+                "package.json",
+                r#"{"engines":{"node":"^20.19.0 || >=22.12.0"}}"#,
+                Match,
+            ),
+            (
+                "package.json",
+                r#"{"engines":{"node":"^18 || ^20"}}"#,
+                Mismatch,
+            ),
+            ("package.json", r#"{"engines":{"node":[18]}}"#, Unverified),
+            ("package.json", r#"{"volta":{"node":18}}"#, Unverified),
+            (
+                "package.json",
+                r#"{"devEngines":{"runtime":{"name":"node","version":"^18"}}}"#,
+                Mismatch,
+            ),
+            (
+                "package.json",
+                r#"{"devEngines":{"runtime":[{"name":"node","version":">=22"}]}}"#,
+                Match,
+            ),
+            (
+                "package.json",
+                r#"{"devEngines":{"runtime":[{"name":"node","version":"^18"},{"name":"bun"}]}}"#,
+                Unverified,
+            ),
+            ("mise.toml", "[tools]\nnode = ['18', '20']", Unverified),
+            ("mise.toml", "[tools]\nnode = {version = '18'}", Mismatch),
+            (
+                "mise.toml",
+                "[tools]\nnode = {path = '/opt/node'}",
+                Unverified,
+            ),
+            ("mise.local.toml", "[tools]\nnode = '18'", Mismatch),
+            (".tool-versions", "nodejs 18.1.0 20.1.0", Unverified),
+            (".nvmrc", "18", Mismatch),
+        ];
+        let python = [
+            (
+                "pyproject.toml",
+                "[project]\nrequires-python = '~=3.10'",
+                Match,
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nrequires-python = 3.10",
+                Unverified,
+            ),
+            (
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\npython = '^2.7 || ^3.6'",
+                Match,
+            ),
+            (
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\npython = '^4.0'",
+                Mismatch,
+            ),
+            (
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\npython = {version = '^4.0'}",
+                Unverified,
+            ),
+            ("Pipfile", "[requires]\npython_version = '3.9'", Mismatch),
+        ];
+        let rustc = [
+            ("Cargo.toml", "[package]\nrust-version = '1.200'", Mismatch),
+            (
+                "Cargo.toml",
+                "[package]\nrust-version.workspace = true",
+                Unverified,
+            ),
+            (
+                "Cargo.toml",
+                "[workspace.package]\nrust-version = '1.200'",
+                Mismatch,
+            ),
+        ];
+        let verdict = |tool: &str, version: &str, dir: &Path| {
+            let project = crate::project::inspect(dir, false);
+            let declared: Vec<_> = project.requirements(tool).cloned().collect();
+            assess(
+                Some(version),
+                &applicable(tool, Some(Kind::Direct), &declared),
+            )
+            .0
+        };
+        let cases = [
+            ("node", "26.13.0", &node[..]),
+            ("python", "3.15.2", &python),
+            ("rustc", "1.100.0", &rustc),
+        ];
+        for (tool, version, cases) in cases {
+            for (file, text, expected) in cases {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap();
+                std::fs::create_dir(root.join(".git")).unwrap();
+                std::fs::write(root.join(file), text).unwrap();
+                assert_eq!(verdict(tool, version, &root), *expected, "{file}: {text}");
+            }
+        }
+        // A member crate inherits from the workspace above it.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let member = root.join("crates/member");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.package]\nrust-version = '1.200'",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nrust-version.workspace = true",
+        )
+        .unwrap();
+        assert_eq!(verdict("rustc", "1.100.0", &member), Mismatch);
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname = 'm'").unwrap();
+        assert_eq!(
+            verdict("rustc", "1.100.0", &member),
+            Comparison::NoConstraint
         );
     }
 }

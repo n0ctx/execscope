@@ -1,4 +1,5 @@
 use super::*;
+use crate::project::{MISE_LOCAL, MISE_SHARED};
 
 #[derive(Debug, Serialize, Clone)]
 pub(super) struct Context {
@@ -219,21 +220,11 @@ pub(super) fn mise_request(
                 format!("mise.{env}.local.toml"),
             ]);
         }
-        files.extend([".mise.local.toml".into(), "mise.local.toml".into()]);
+        files.extend(MISE_LOCAL.iter().map(|f| f.to_string()));
         for env in envs.iter().rev() {
             files.extend([format!(".mise.{env}.toml"), format!("mise.{env}.toml")]);
         }
-        files.extend(
-            [
-                ".mise.toml",
-                "mise.toml",
-                "mise/config.toml",
-                ".mise/config.toml",
-                ".config/mise.toml",
-                ".config/mise/config.toml",
-            ]
-            .map(str::to_owned),
-        );
+        files.extend(MISE_SHARED.iter().map(|f| f.to_string()));
         if let Some(pin) = layer(dir, files, "mise_project_config")? {
             return Ok(Some(pin));
         }
