@@ -11,7 +11,7 @@ import zipfile
 
 
 TARGETS = {
-    "x86_64-pc-windows-msvc", "x86_64-apple-darwin", "aarch64-apple-darwin",
+    "x86_64-pc-windows-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin",
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
 }
 
@@ -45,6 +45,13 @@ def notices(target):
     return "\n".join(lines).encode("utf-8")
 
 
+def anonymous(info):
+    """Drop the packager's account from an archive entry."""
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=sorted(TARGETS))
@@ -69,9 +76,9 @@ def main():
             out.writestr("THIRD-PARTY-NOTICES.txt", terms)
     else:
         with tarfile.open(archive, "w:gz") as out:
-            out.add(binary, arcname=basename)
+            out.add(binary, arcname=basename, filter=anonymous)
             for doc in docs:
-                out.add(doc, arcname=doc.relative_to(repo).as_posix())
+                out.add(doc, arcname=doc.relative_to(repo).as_posix(), filter=anonymous)
             info = tarfile.TarInfo("THIRD-PARTY-NOTICES.txt")
             info.size = len(terms)
             out.addfile(info, io.BytesIO(terms))
