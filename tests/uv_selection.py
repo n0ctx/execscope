@@ -34,8 +34,8 @@ def main():
         python = data["preflight"]["requirements"][0]
         context = python["managed"]["uv_project"]
         def normalized(path):
-            # Compare the invocation paths without resolving the venv's python symlink.
-            return os.path.normcase(os.path.abspath(str(path).removeprefix("\\\\?\\")))
+            # Compare environments: uv may start bin/python or bin/python3, links to one interpreter.
+            return os.path.normcase(os.path.dirname(os.path.abspath(str(path).removeprefix("\\\\?\\"))))
         assert context["state"] == "existing_project_interpreter_candidate", context
         assert normalized(context["executable"]) == normalized(actual), (context, actual)
         assert normalized(python["selected_invocation"]) != normalized(actual), python
