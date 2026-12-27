@@ -580,6 +580,18 @@ fn node(p: &mut Project, root: &Path) {
 fn dev_engines(p: &mut Project, root: &Path, engines: &Value) {
     let source = "package.json:devEngines";
     let managers = ["npm", "pnpm", "yarn", "bun"].as_slice();
+    // npm rejects anything but an object with these fields, so the author's intent is unknown.
+    let fields = ["runtime", "packageManager", "cpu", "os", "libc"];
+    let malformed = match engines {
+        Value::Null => false,
+        Value::Object(map) => map.keys().any(|key| !fields.contains(&key.as_str())),
+        _ => true,
+    };
+    if malformed {
+        for tool in managers.iter().chain(&["node"]) {
+            p.declare(root, tool, &Value::Bool(true), source, "constraint");
+        }
+    }
     for (field, tools) in [("runtime", &["node"][..]), ("packageManager", managers)] {
         let entries = match &engines[field] {
             Value::Array(items) => items.as_slice(),
@@ -600,14 +612,16 @@ fn dev_engines(p: &mut Project, root: &Path, engines: &Value) {
                 p.package_manager = Some(tool.to_owned());
                 p.package_manager_source = Some(source);
             }
-            if matches!(entry["onFail"].as_str(), Some("ignore" | "warn")) || name == Some("deno") {
+            if matches!(entry["onFail"].as_str(), Some("ignore" | "warn")) {
                 continue;
             }
-            let Some(tool) = known else {
-                // Not an entry npm accepts, so it may concern any tool of this field.
+            if known.is_none() || field == "runtime" && known != Some("node") {
+                // Another runtime, or not an entry npm accepts: Node may not be what runs this.
                 for tool in tools {
                     p.declare(root, tool, &Value::Bool(true), source, "constraint");
                 }
+            }
+            let Some(tool) = known else {
                 continue;
             };
             // Any one entry of a list satisfies it, so no single version is required.
@@ -649,13 +663,16 @@ fn python(p: &mut Project, root: &Path) {
         p.requirement(root, "python", &value, ".python-version", "python_pin");
     }
     if let Some(config) = p.read(root, "setup.cfg") {
-        let declares = ["metadata", "options"]
-            .iter()
-            .any(|name| ini_section(&config, name).is_some());
+        let config = ini(&config);
+        let declares = config.contains_key("metadata") || config.contains_key("options");
         p.defines(root, "python", declares);
-        if let Some(value) = python_requires(&config) {
+        let options = config.get("options");
+        if let Some(value) = options.and_then(|o| {
+            o.get("python_requires")
+                .or_else(|| o.get("python-requires"))
+        }) {
             let source = "setup.cfg:python_requires";
-            p.requirement(root, "python", &value, source, "constraint");
+            p.requirement(root, "python", value, source, "constraint");
         }
     }
     if let Some(config) = p.toml(root, "Pipfile") {
@@ -668,37 +685,47 @@ fn python(p: &mut Project, root: &Path) {
     }
 }
 
-/// Lines of an INI section, read the way Python's `configparser` does.
-fn ini_section<'a>(config: &'a str, name: &str) -> Option<impl Iterator<Item = &'a str>> {
-    let header = |line: &str| -> Option<String> {
-        let (inner, _) = line.strip_prefix('[')?.rsplit_once(']')?;
-        Some(inner.to_owned())
-    };
-    let mut lines = config.lines();
-    lines.find(|line| header(line).as_deref() == Some(name))?;
-    Some(
-        lines
-            .take_while(move |line| header(line).is_none())
-            .filter(|line| !line.trim_start().starts_with(['#', ';'])),
-    )
-}
-
-/// `python_requires` from `[options]`; continuation lines are joined.
-fn python_requires(config: &str) -> Option<String> {
-    let mut lines = ini_section(config, "options")?.skip_while(|line| {
-        line.starts_with([' ', '\t'])
-            || line.split_once(['=', ':']).is_none_or(|(key, _)| {
-                !matches!(
-                    key.trim_end().to_ascii_lowercase().as_str(),
-                    "python_requires" | "python-requires"
-                )
-            })
-    });
-    let mut value = lines.next()?.split_once(['=', ':'])?.1.trim().to_owned();
-    for line in lines.take_while(|line| line.starts_with([' ', '\t'])) {
-        value.push_str(line.trim());
+/// Sections of an INI file, read the way Python's `configparser` does: a deeper indent
+/// continues a value, blank lines and comments do not end it, `[DEFAULT]` fills every section.
+fn ini(config: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut sections = BTreeMap::<String, BTreeMap<String, String>>::new();
+    let (mut section, mut key, mut indent) = (None::<String>, None::<String>, 0);
+    for line in config.lines() {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with(['#', ';']) {
+            continue;
+        }
+        let depth = line.len() - line.trim_start().len();
+        if let (Some(section), Some(key)) = (&section, &key)
+            && depth > indent
+        {
+            if let Some(value) = sections.get_mut(section).and_then(|s| s.get_mut(key)) {
+                value.push(' ');
+                value.push_str(text);
+            }
+            continue;
+        }
+        indent = depth;
+        let header = text.strip_prefix('[').and_then(|s| s.rsplit_once(']'));
+        if let Some((name, _)) = header.filter(|(name, _)| !name.is_empty()) {
+            sections.entry(name.to_owned()).or_default();
+            (section, key) = (Some(name.to_owned()), None);
+        } else if let Some(section) = &section {
+            let (name, value) = text.split_once(['=', ':']).unwrap_or((text, ""));
+            let name = name.trim_end().to_lowercase();
+            if let Some(options) = sections.get_mut(section) {
+                options.insert(name.clone(), value.trim().to_owned());
+            }
+            key = Some(name);
+        }
     }
-    Some(value)
+    let defaults = sections.remove("DEFAULT").unwrap_or_default();
+    for options in sections.values_mut() {
+        for (name, value) in &defaults {
+            options.entry(name.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    sections
 }
 
 fn msrv(p: &mut Project, root: &Path, value: &Value, source: &'static str) {
