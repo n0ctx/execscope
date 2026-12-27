@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the ExecScope binary from a GitHub release, verifying its checksum.
 #
-#   curl -fsSL https://raw.githubusercontent.com/n0ctx/execscope/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/n0ctx/execscope/main/scripts/install.sh | bash
 #   ./install.sh --version 0.2.0 --prefix /usr/local/bin
 #
 # Environment: EXECSCOPE_VERSION, EXECSCOPE_PREFIX, EXECSCOPE_TARGET.
@@ -94,8 +94,10 @@ if [ -z "$VERSION" ]; then
     die "cannot reach GitHub to find the latest release"
   VERSION="${latest_url##*/}"
   VERSION="${VERSION#v}"
+  # Without a release, GitHub redirects to the release list instead of a tag.
   case "$VERSION" in
-    ""|latest) die "no published release found; pass --version with an existing tag" ;;
+    [0-9]*) ;;
+    *) die "no published release found; pass --version with an existing tag" ;;
   esac
 fi
 
