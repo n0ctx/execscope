@@ -980,20 +980,19 @@ pub(crate) static SIGNATURES: &[Signature] = &[
 
 // ---- Product-specific hooks -------------------------------------------------
 
-/// Spellings under which harnesses record a project directory. On Windows the
-/// canonical `\\?\C:\...` form is also offered as `C:\...` and `C:/...`.
-fn project_keys(x: &Extraction<'_>) -> Vec<String> {
-    let mut keys = Vec::new();
-    for dir in x.project {
-        let text = dir.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            let plain = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
-            keys.push(plain.replace('\\', "/"));
-            keys.push(plain);
-        }
-        keys.push(text);
+/// Spellings under which harnesses record a directory. On Windows the canonical
+/// `\\?\C:\...` form is also offered as `C:\...` and `C:/...`.
+fn spellings(dir: &Path) -> Vec<String> {
+    let text = dir.to_string_lossy().into_owned();
+    if !cfg!(windows) {
+        return vec![text];
     }
-    keys
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
+    vec![plain.replace('\\', "/"), plain, text]
+}
+
+fn project_keys(x: &Extraction<'_>) -> Vec<String> {
+    x.project.iter().flat_map(|dir| spellings(dir)).collect()
 }
 
 /// Claude Code keeps user/local MCP declarations and per-project trust in
@@ -1303,8 +1302,11 @@ fn pi_trust(x: &mut Extraction<'_>) -> Option<bool> {
     if let Read::Parsed(Value::Object(map)) = x.load(&root.join("trust.json"), Json) {
         let cwd = x.project.first()?.clone();
         for dir in cwd.ancestors().take(64) {
-            if let Some(decision) = map.get(&*dir.to_string_lossy()).and_then(Value::as_bool) {
-                return Some(decision);
+            let decision = spellings(dir)
+                .iter()
+                .find_map(|key| map.get(key)?.as_bool());
+            if decision.is_some() {
+                return decision;
             }
         }
     }

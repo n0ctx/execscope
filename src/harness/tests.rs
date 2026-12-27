@@ -24,20 +24,29 @@ impl Fixture {
         let home = base.join("home");
         let project = home.join("work").join("app");
         fs::create_dir_all(project.join(".git")).unwrap();
+        let local = home.join("AppData").join("Local");
         Self {
             _dir: dir,
             home,
             project,
-            vars: HashMap::new(),
+            vars: HashMap::from([("LOCALAPPDATA".into(), local.to_string_lossy().into_owned())]),
             chain: vec![],
             commands: HashMap::new(),
             unavailable: false,
         }
     }
 
+    /// A path under the fixture home; Hermes keeps its root in `%LOCALAPPDATA%` on Windows.
+    fn at(&self, rel: &str) -> PathBuf {
+        match rel.strip_prefix(".hermes/") {
+            Some(rest) if cfg!(windows) => self.home.join("AppData/Local/hermes").join(rest),
+            _ => self.home.join(rel),
+        }
+    }
+
     /// Writes a file relative to the fixture home and returns its path.
     fn file(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.home.join(rel);
+        let path = self.at(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
         path
@@ -133,6 +142,12 @@ impl Fixture {
     }
 }
 
+/// A directory as harnesses record it: never in the canonical `\\?\` form of Windows.
+fn recorded(dir: &Path) -> String {
+    let text = dir.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
 fn find<'a>(h: &'a Harness, id: &str) -> &'a Candidate {
     h.candidates
         .iter()
@@ -185,7 +200,7 @@ fn claude_code_native_install_settings_state_and_trust() {
                "enabledPlugins":{{"fmt@market":true,"old@market":false}},"env":{{"TOKEN":"{SECRET}"}},"futureKey":{{"x":1}}}}"#
         ),
     );
-    let project = f.project.to_string_lossy().into_owned();
+    let project = recorded(&f.project);
     f.file(
         ".claude.json",
         &serde_json::json!({
@@ -235,7 +250,7 @@ fn claude_code_trusted_project_model_and_env_override() {
     let mut f = Fixture::new();
     f.ancestor(".local/share/claude/versions/2.1.330", &[]);
     f.file(".claude/settings.json", r#"{"model":"opus"}"#);
-    let project = f.project.to_string_lossy().into_owned();
+    let project = recorded(&f.project);
     f.file(
         ".claude.json",
         &serde_json::json!({"projects": {project: {"hasTrustDialogAccepted": true}}}).to_string(),
@@ -275,7 +290,7 @@ fn codex_npm_launcher_profile_trust_and_project_precedence() {
         r#"{"name":"@openai/codex","version":"0.169.0"}"#,
     );
     f.script("/usr/local/bin/node", &format!("{pkg}/bin/codex.js"), &[]);
-    let project = f.project.to_string_lossy().into_owned();
+    let project = recorded(&f.project);
     f.file(
         ".codex/config.toml",
         &format!(
@@ -284,7 +299,7 @@ fn codex_npm_launcher_profile_trust_and_project_precedence() {
              [mcp_servers.computer]\ncommand = \"x\"\nenabled = false\n[mcp_servers.docs]\nurl = \"https://h/mcp\"\nbearer_token_env_var = \"{SECRET}\"\n\
              [model_providers.local]\nexperimental_bearer_token = \"{SECRET}\"\n\
              [agents]\nmax_concurrent_threads_per_session = 4\n[agents.reviewer]\ndescription = \"r\"\n\
-             [projects.\"{project}\"]\ntrust_level = \"trusted\"\n"
+             [projects.'{project}']\ntrust_level = \"trusted\"\n"
         ),
     );
     f.file(".codex/agents/default.toml", "name = \"default\"\n");
@@ -316,10 +331,10 @@ fn codex_untrusted_project_is_declared_only() {
         ".codex/packages/standalone/releases/0.170.0/bin/codex",
         &["codex"],
     );
-    let project = f.project.to_string_lossy().into_owned();
+    let project = recorded(&f.project);
     f.file(
         ".codex/config.toml",
-        &format!("model = \"gpt-user\"\n[projects.\"{project}\"]\ntrust_level = \"untrusted\"\n"),
+        &format!("model = \"gpt-user\"\n[projects.'{project}']\ntrust_level = \"untrusted\"\n"),
     );
     f.file(
         ".codex/packages/standalone/current/codex-package.json",
@@ -360,7 +375,7 @@ fn gemini_cli_identity_trust_and_shared_gemini_folder() {
         ".gemini/settings.json",
         r#"{"model":{"name":"gemini-9-pro"},"general":{"defaultApprovalMode":"plan"},"mcpServers":{"fs":{"command":"x"}}}"#,
     );
-    let project = f.project.to_string_lossy().into_owned();
+    let project = recorded(&f.project);
     f.file(
         ".gemini/trustedFolders.json",
         &serde_json::json!({ project: "DO_NOT_TRUST" }).to_string(),
@@ -394,7 +409,7 @@ fn antigravity_bundle_identity_and_settings() {
     let mut f = Fixture::new();
     f.app("Antigravity.app", "com.google.antigravity", "2.34.0");
     f.ancestor("Applications/Antigravity.app/Contents/MacOS/Electron", &[]);
-    let project = f.project.to_string_lossy().into_owned();
+    let project = recorded(&f.project);
     f.file(
         ".gemini/antigravity-cli/settings.json",
         &serde_json::json!({"model": "gemini-x", "modelProvider": "gemini", "agentMode": "plan",
@@ -502,10 +517,10 @@ fn grok_build_paths_acp_surface_and_agent_name_collision() {
          [ui]\npermission_mode = \"plan\"\n[mcp_servers.web]\nurl = \"https://h\"\n[mcp_servers.fs]\ncommand = \"x\"\n\
          [compat.claude]\nskills = true\n",
     );
-    let project = f.project.to_string_lossy().into_owned();
+    let project = recorded(&f.project);
     f.file(
         ".grok/trusted_folders.toml",
-        &format!("[folders.\"{project}\"]\ntrusted = true\n"),
+        &format!("[folders.'{project}']\ntrusted = true\n"),
     );
     f.project_file(".grok/config.toml", "[mcp_servers.proj]\ncommand = \"y\"\n");
     // Grok imports Claude/Cursor resources; that must not make them linked.
@@ -721,7 +736,7 @@ fn pi_managed_install_trust_and_extension_caveat() {
     );
     f.file(".pi/agent/extensions/pi-subagent.ts", "export default {}");
     f.file(".pi/agent/agents/explorer.md", "---\nname: explorer\n---");
-    let parent = f.project.parent().unwrap().to_string_lossy().into_owned();
+    let parent = recorded(f.project.parent().unwrap());
     f.file(
         ".pi/agent/trust.json",
         &serde_json::json!({ parent: true }).to_string(),
@@ -1366,8 +1381,8 @@ fn gemini_and_claude_trust_cover_enclosing_entries() {
     f.ancestor("/x/node_modules/@google/gemini-cli/bundle/gemini.js", &[]);
     f.file(".gemini/settings.json", "{}");
     f.project_file(".gemini/settings.json", r#"{"model":{"name":"p"}}"#);
-    let parent = f.project.parent().unwrap().to_string_lossy().into_owned();
-    let own = f.project.to_string_lossy().into_owned();
+    let parent = recorded(f.project.parent().unwrap());
+    let own = recorded(&f.project);
     f.file(
         ".gemini/trustedFolders.json",
         &serde_json::json!({ own.clone(): "TRUST_PARENT" }).to_string(),
@@ -1394,8 +1409,8 @@ fn gemini_and_claude_trust_cover_enclosing_entries() {
     fs::remove_dir_all(g.project.join(".git")).unwrap();
     fs::create_dir_all(g.home.join("work/.git")).unwrap();
     g.project = g.project.join("sub");
-    let root = g.home.join("work").to_string_lossy().into_owned();
-    let cwd = g.project.to_string_lossy().into_owned();
+    let root = recorded(&g.home.join("work"));
+    let cwd = recorded(&g.project);
     g.file(
         ".claude.json",
         &serde_json::json!({"projects": {cwd: {"hasTrustDialogAccepted": false}, root: {"hasTrustDialogAccepted": true}}})
