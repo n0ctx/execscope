@@ -189,17 +189,7 @@ pub(crate) fn enrich(
     project_roots: &[&Path],
     python_root: Option<&Path>,
 ) -> Managed {
-    let mut r = Managed {
-        selected: None,
-        alternatives: vec![],
-        blocker: None,
-        source: "bounded_static_evidence",
-        evidence: vec![],
-        requested: None,
-        discovered_version: None,
-        version_source: None,
-        uv_project: None,
-    };
+    let mut r = Managed::bare("bounded_static_evidence", None);
     let dirs = std::iter::once(cwd)
         .chain(project_roots.iter().copied())
         .take(24);
@@ -454,7 +444,6 @@ pub(crate) fn enrich(
 }
 
 impl Managed {
-    #[cfg(test)]
     pub(crate) fn bare(source: &'static str, selected: Option<PathBuf>) -> Self {
         Self {
             selected,
@@ -754,8 +743,12 @@ fn rustup(
         });
         r.note("rustup_selected_target_missing");
     } else {
-        if governing && let Some(version) = toolchain_semver(toolchain.file_name()) {
-            r.record_version(&version, "rustup_toolchain_directory");
+        if governing {
+            if let Some(version) = toolchain_semver(toolchain.file_name()) {
+                r.record_version(&version, "rustup_toolchain_directory");
+            } else if let Some(version) = channel_version(&toolchain) {
+                r.record_version(&version, "rustup_channel_manifest");
+            }
         }
         r.observe(tool, governing, "rustup_selected_toolchain", pin);
     }
@@ -788,6 +781,17 @@ fn toolchain_semver(name: Option<&std::ffi::OsStr>) -> Option<String> {
     (head.len() <= 32
         && semver::Version::parse(head).is_ok_and(|v| v.pre.is_empty() && v.build.is_empty()))
     .then(|| head.to_owned())
+}
+
+/// The release a channel such as `stable` was at when rustup last updated the toolchain.
+/// `cargo --version` follows rustc; the manifest's own cargo entry is its crate version.
+fn channel_version(toolchain: &Path) -> Option<String> {
+    let manifest = safe::read(
+        &toolchain.join("lib/rustlib/multirust-channel-manifest.toml"),
+        4 * 1024 * 1024,
+    )?;
+    let (_, package) = manifest.split_once("\n[pkg.rustc]\nversion = \"")?;
+    package.split([' ', '"']).next().map(str::to_owned)
 }
 
 fn corepack(r: &mut Managed, root: &Path, name: &str, pin: &str) {
@@ -868,17 +872,7 @@ fn windows_alternates(r: &mut Managed, name: &str) {
 mod tests {
     use super::*;
     fn new() -> Managed {
-        Managed {
-            selected: None,
-            alternatives: vec![],
-            blocker: None,
-            source: "fixture",
-            evidence: vec![],
-            requested: None,
-            discovered_version: None,
-            version_source: None,
-            uv_project: None,
-        }
+        Managed::bare("fixture", None)
     }
     #[test]
     fn aliases_proxies_wrappers_and_real_symlinks_are_distinct() {
@@ -1025,6 +1019,15 @@ mod tests {
         assert_eq!(r.version_source, Some("rustup_toolchain_directory"));
         assert!(r.selected.is_some());
         assert!(r.blocker.is_none());
+        let stable = home.join("toolchains/stable-test-host");
+        fs::create_dir_all(stable.join("lib/rustlib")).unwrap();
+        fs::write(
+            stable.join("lib/rustlib/multirust-channel-manifest.toml"),
+            "manifest-version = \"2\"\n\n[pkg.cargo]\nversion = \"0.100.0 (abc 2026-10-01)\"\n\n[pkg.rustc]\nversion = \"1.99.1 (def 2026-10-01)\"\n",
+        )
+        .unwrap();
+        assert_eq!(channel_version(&stable).as_deref(), Some("1.99.1"));
+        assert_eq!(channel_version(&home), None);
         assert_eq!(
             toolchain_semver(Some(std::ffi::OsStr::new("stable-aarch64-apple-darwin"))),
             None

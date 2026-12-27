@@ -466,6 +466,16 @@ fn version_from(name: &str, bytes: &[u8]) -> Option<String> {
     if semver::Version::parse(value).is_ok() {
         return Some(value.to_owned());
     }
+    // `3.15.0rc1` and `21.0.0git` are not the release their leading digits name.
+    let suffixed = value.split('.').take(3).any(|part| {
+        part.starts_with(|c: char| c.is_ascii_digit()) && !part.bytes().all(|b| b.is_ascii_digit())
+    });
+    if suffixed {
+        return value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+            .then(|| value.to_owned());
+    }
     let parts = value
         .split('.')
         .take(4)
@@ -498,6 +508,14 @@ mod tests {
             ),
             Some("21.0.0".into())
         );
+        for (name, line, version) in [
+            ("python", "Python 3.15.0rc1", "3.15.0rc1"),
+            ("python", "Python 3.13.1+", "3.13.1+"),
+            ("go", "go version go1.27rc1 linux/amd64", "1.27rc1"),
+            ("git", "git version 2.42.3.windows.1", "2.42.3"),
+        ] {
+            assert_eq!(version_from(name, line.as_bytes()), Some(version.into()));
+        }
         assert_eq!(version_from("git", b"ignore this 2.42.3"), None);
         assert_eq!(version_from("git", b"git version \x1b[31m2.42.3"), None);
         assert_eq!(version_from("git", &[b'a'; 4097]), None);
