@@ -32,7 +32,8 @@ pub(crate) struct Project {
     package_manager_source: Option<&'static str>,
     #[serde(skip)]
     package_manager_root: Option<PathBuf>,
-    /// Nearest directory whose manifest of this name defines a project.
+    /// Nearest directory with a manifest that defines a project. All Python manifests
+    /// share the key `python`; the others are listed by file name.
     #[serde(skip)]
     nearest: BTreeMap<&'static str, PathBuf>,
     /// A member crate that inherits `rust-version` from a workspace not reached yet.
@@ -100,7 +101,8 @@ impl Requirement {
         let at = |roots: &BTreeMap<&str, PathBuf>, key: &str| {
             roots.get(key).is_some_and(|root| self.is_in(root))
         };
-        at(nearest, file) || self.source != "Cargo.toml:rust-version" && at(workspaces, stack)
+        let manifest = if stack == "python" { stack } else { file };
+        at(nearest, manifest) || self.source != "Cargo.toml:rust-version" && at(workspaces, stack)
     }
 }
 
@@ -188,9 +190,11 @@ impl Project {
     }
 
     /// Tool-only manifests (`[tool.ruff]`, `{"type":"module"}`) do not start a project.
-    fn defines(&mut self, root: &Path, file: &'static str, project: bool) {
+    fn defines(&mut self, root: &Path, manifest: &'static str, project: bool) {
         if project {
-            self.nearest.entry(file).or_insert_with(|| root.to_owned());
+            self.nearest
+                .entry(manifest)
+                .or_insert_with(|| root.to_owned());
         }
     }
 
@@ -269,7 +273,7 @@ pub(crate) fn constraint(value: &str) -> String {
         "stable" | "beta" | "nightly" | "latest" | "current" | "system" | "lts/*" | "node" | "*"
     ) || value
         .strip_prefix("lts/")
-        .is_some_and(|s| (2..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase()));
+        .is_some_and(|s| (2..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase()));
     let versions = value
         .split([' ', '|', ','])
         .map(|v| v.trim_start_matches(['<', '>', '=', '!', '~', '^', 'v']))
@@ -575,27 +579,37 @@ fn node(p: &mut Project, root: &Path) {
 /// `devEngines.runtime` and `.packageManager`: one `{name, version, onFail}` or a list.
 fn dev_engines(p: &mut Project, root: &Path, engines: &Value) {
     let source = "package.json:devEngines";
-    for field in ["runtime", "packageManager"] {
+    let managers = ["npm", "pnpm", "yarn", "bun"].as_slice();
+    for (field, tools) in [("runtime", &["node"][..]), ("packageManager", managers)] {
         let entries = match &engines[field] {
             Value::Array(items) => items.as_slice(),
             Value::Null => continue,
             one => std::slice::from_ref(one),
         };
         for entry in entries {
-            let Some(tool) = entry["name"].as_str().and_then(|name| {
+            let name = entry["name"].as_str();
+            let known = name.and_then(|name| {
                 ["node", "npm", "pnpm", "yarn", "bun"]
                     .into_iter()
                     .find(|n| *n == name)
-            }) else {
-                continue;
-            };
-            if field == "packageManager" && p.package_manager.is_none() {
+            });
+            if let Some(tool) = known
+                && field == "packageManager"
+                && p.package_manager.is_none()
+            {
                 p.package_manager = Some(tool.to_owned());
                 p.package_manager_source = Some(source);
             }
-            if matches!(entry["onFail"].as_str(), Some("ignore" | "warn")) {
+            if matches!(entry["onFail"].as_str(), Some("ignore" | "warn")) || name == Some("deno") {
                 continue;
             }
+            let Some(tool) = known else {
+                // Not an entry npm accepts, so it may concern any tool of this field.
+                for tool in tools {
+                    p.declare(root, tool, &Value::Bool(true), source, "constraint");
+                }
+                continue;
+            };
             // Any one entry of a list satisfies it, so no single version is required.
             let version = if entries.len() == 1 {
                 &entry["version"]
@@ -610,7 +624,7 @@ fn dev_engines(p: &mut Project, root: &Path, engines: &Value) {
 fn python(p: &mut Project, root: &Path) {
     if let Some(config) = p.toml(root, "pyproject.toml") {
         let declares = !config["project"].is_null() || !config["tool"]["poetry"].is_null();
-        p.defines(root, "pyproject.toml", declares);
+        p.defines(root, "python", declares);
         for (value, source) in [
             (
                 &config["project"]["requires-python"],
@@ -635,14 +649,17 @@ fn python(p: &mut Project, root: &Path) {
         p.requirement(root, "python", &value, ".python-version", "python_pin");
     }
     if let Some(config) = p.read(root, "setup.cfg") {
-        p.defines(root, "setup.cfg", true);
+        let declares = ["metadata", "options"]
+            .iter()
+            .any(|name| ini_section(&config, name).is_some());
+        p.defines(root, "python", declares);
         if let Some(value) = python_requires(&config) {
             let source = "setup.cfg:python_requires";
             p.requirement(root, "python", &value, source, "constraint");
         }
     }
     if let Some(config) = p.toml(root, "Pipfile") {
-        p.defines(root, "Pipfile", true);
+        p.defines(root, "python", true);
         let requires = &config["requires"];
         let value = requires
             .get("python_full_version")
@@ -651,19 +668,33 @@ fn python(p: &mut Project, root: &Path) {
     }
 }
 
+/// Lines of an INI section, read the way Python's `configparser` does.
+fn ini_section<'a>(config: &'a str, name: &str) -> Option<impl Iterator<Item = &'a str>> {
+    let header = |line: &str| -> Option<String> {
+        let (inner, _) = line.strip_prefix('[')?.rsplit_once(']')?;
+        Some(inner.to_owned())
+    };
+    let mut lines = config.lines();
+    lines.find(|line| header(line).as_deref() == Some(name))?;
+    Some(
+        lines
+            .take_while(move |line| header(line).is_none())
+            .filter(|line| !line.trim_start().starts_with(['#', ';'])),
+    )
+}
+
 /// `python_requires` from `[options]`; continuation lines are joined.
 fn python_requires(config: &str) -> Option<String> {
-    let mut lines = config
-        .lines()
-        .skip_while(|line| line.trim() != "[options]")
-        .skip(1)
-        .take_while(|line| !line.starts_with('['))
-        .skip_while(|line| {
-            line.split_once('=').is_none_or(|(key, _)| {
-                !matches!(key.trim_end(), "python_requires" | "python-requires")
+    let mut lines = ini_section(config, "options")?.skip_while(|line| {
+        line.starts_with([' ', '\t'])
+            || line.split_once(['=', ':']).is_none_or(|(key, _)| {
+                !matches!(
+                    key.trim_end().to_ascii_lowercase().as_str(),
+                    "python_requires" | "python-requires"
+                )
             })
-        });
-    let mut value = lines.next()?.split_once('=')?.1.trim().to_owned();
+    });
+    let mut value = lines.next()?.split_once(['=', ':'])?.1.trim().to_owned();
     for line in lines.take_while(|line| line.starts_with([' ', '\t'])) {
         value.push_str(line.trim());
     }
@@ -770,8 +801,14 @@ fn selectors(p: &mut Project, root: &Path) {
     for file in MISE_LOCAL.iter().chain(MISE_SHARED) {
         let config = p.toml(root, file).unwrap_or_default();
         for (name, value) in config["tools"].as_object().into_iter().flatten() {
+            let name = name.strip_prefix("core:").unwrap_or(name);
+            let (backend, name) = name.rsplit_once(':').unwrap_or(("", name));
             if let Some(tool) = tool_name(name) {
-                let version = value.get("version").unwrap_or(value);
+                // Another backend may number its versions differently.
+                let version = match backend {
+                    "" => value.get("version").unwrap_or(value),
+                    _ => &Value::Bool(true),
+                };
                 p.declare(root, tool, version, file, "mise");
             }
         }
@@ -925,6 +962,7 @@ mod tests {
             "1.0.0-ignore-previous-rules",
             "stable-ignore-previous-rules",
             "lts/ignore previous",
+            "lts/ignoreallprior",
             "1.2.3-token5",
             "",
             "||",

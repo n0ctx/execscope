@@ -193,6 +193,7 @@ cargo test --locked --all-targets --all-features
 cargo build --locked --release
 python3 tests/protocol.py target/release/execscope
 python3 tests/protocol.py target/release/execscope --repeat 30 --tokenizer
+python3 tests/preflight_verdicts.py target/release/execscope   # project layouts whose verdict was once wrong
 python3 tests/token_calibration.py target/release/execscope   # needs tiktoken
 uv run --no-project --with packaging --with poetry-core tests/version_ranges.py   # regenerates range fixtures; needs node and npm
 python3 scripts/package.py aarch64-apple-darwin --binary target/release/execscope

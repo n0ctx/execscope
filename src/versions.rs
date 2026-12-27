@@ -51,6 +51,9 @@ fn satisfies(installed: &Version, requirement: &str, syntax: Syntax) -> Option<b
 }
 
 fn all(installed: &Version, range: &str, syntax: Syntax) -> Option<bool> {
+    if syntax == Syntax::Npm && range.contains(',') {
+        return None;
+    }
     if syntax == Syntax::Npm
         && let Some((low, high)) = range.split_once(" - ")
     {
