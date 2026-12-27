@@ -545,13 +545,17 @@ fn applicable<'a>(
         Some(Kind::Volta) => &["volta"],
         Some(Kind::Rustup) => &[],
         _ if name == "node" => &["node_pin", "fnm_pin", "volta", "mise", "asdf"],
-        _ if name == "python" => &["python_pin"],
-        _ if matches!(name, "rustc" | "cargo") => &["rustup"],
-        _ => &[],
+        _ if name == "python" => &["python_pin", "mise", "asdf"],
+        _ if matches!(name, "rustc" | "cargo") => &["rustup", "mise", "asdf"],
+        _ => &["mise", "asdf"],
     };
-    if let Some(pin) = pins.iter().find_map(|pin| all().find(|r| r.kind == *pin)) {
-        out.push(pin);
-    }
+    // The nearest version file wins; the order above only breaks ties in one directory.
+    let rank = |r: &Requirement| pins.iter().position(|pin| *pin == r.kind);
+    out.extend(
+        all()
+            .filter(|r| rank(r).is_some())
+            .min_by_key(|r| (std::cmp::Reverse(r.depth()), rank(r))),
+    );
     out
 }
 
@@ -563,7 +567,9 @@ fn assess(version: Option<&str>, constraints: &[&Requirement]) -> (Comparison, O
         } else {
             let syntax = match req.source {
                 "package.json:engines" | "package.json:devEngines" => versions::Syntax::Npm,
-                "pyproject.toml:requires-python" => versions::Syntax::Python,
+                "pyproject.toml:requires-python" | "setup.cfg:python_requires" => {
+                    versions::Syntax::Python
+                }
                 "pyproject.toml:poetry" => versions::Syntax::Poetry,
                 _ => versions::Syntax::Pin,
             };
@@ -803,5 +809,132 @@ mod tests {
             verdict("rustc", "1.100.0", &member),
             Comparison::NoConstraint
         );
+    }
+
+    /// (parent file, child file, tool) read from the child directory.
+    #[test]
+    fn nearest_project_and_its_workspace_govern() {
+        use Comparison::{Match, Mismatch, NoConstraint};
+        let old = r#"{"name":"r","engines":{"node":"18"}}"#;
+        let workspace = r#"{"workspaces":["*"],"engines":{"node":"18"}}"#;
+        let cases = [
+            (
+                "node",
+                ("package.json", old),
+                ("package.json", r#"{"name":"c"}"#),
+                NoConstraint,
+            ),
+            (
+                "node",
+                ("package.json", old),
+                ("package.json", r#"{"type":"module"}"#),
+                Mismatch,
+            ),
+            (
+                "node",
+                ("package.json", workspace),
+                ("package.json", r#"{"engines":{"node":">=18"}}"#),
+                Mismatch,
+            ),
+            (
+                "python",
+                ("pyproject.toml", "[project]\nrequires-python='<3.13'"),
+                (
+                    "pyproject.toml",
+                    "[tool.poetry.dependencies]\npython='^3.15'",
+                ),
+                Match,
+            ),
+            (
+                "python",
+                ("pyproject.toml", "[project]\nrequires-python='<3.13'"),
+                ("pyproject.toml", "[tool.ruff]"),
+                Mismatch,
+            ),
+            (
+                "python",
+                ("pyproject.toml", "[project]\nrequires-python='<3.13'"),
+                ("requirements.txt", "x"),
+                Mismatch,
+            ),
+            (
+                "python",
+                (
+                    "pyproject.toml",
+                    "[project]\nrequires-python='<3.13'\n[tool.uv.workspace]",
+                ),
+                ("pyproject.toml", "[project]\nrequires-python='>=3.9'"),
+                Mismatch,
+            ),
+            (
+                "python",
+                ("README", ""),
+                (
+                    "setup.cfg",
+                    "[options]\npython_requires =\n  >=3.9,\n  <3.12\n",
+                ),
+                Mismatch,
+            ),
+            (
+                "python",
+                ("README", ""),
+                (".tool-versions", "python 3.12.4"),
+                Mismatch,
+            ),
+            (
+                "go",
+                ("README", ""),
+                ("mise.toml", "[tools]\ngo = '1.99'"),
+                Mismatch,
+            ),
+            (
+                "go",
+                ("go.work", "go 1.99"),
+                ("go.mod", "go 1.22"),
+                Mismatch,
+            ),
+            ("go", ("go.mod", "go 1.99"), ("go.mod", "go 1.22"), Match),
+            (
+                "rustc",
+                ("Cargo.toml", "[package]\nrust-version='1.200'\n[workspace]"),
+                ("Cargo.toml", "[package]\nname='c'"),
+                NoConstraint,
+            ),
+            (
+                "node",
+                (".nvmrc", "26"),
+                (".node-version", "18.20.0"),
+                Mismatch,
+            ),
+            (
+                "node",
+                (".nvmrc", "18"),
+                ("mise.toml", "[tools]\nnode='26'"),
+                Match,
+            ),
+        ];
+        for (tool, parent, child, expected) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let dir = root.join("child");
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(root.join(parent.0), parent.1).unwrap();
+            std::fs::write(dir.join(child.0), child.1).unwrap();
+            let version = match tool {
+                "node" => "26.13.0",
+                "python" => "3.15.2",
+                "go" => "1.27.3",
+                _ => "1.100.0",
+            };
+            let project = crate::project::inspect(&dir, false);
+            let declared: Vec<_> = project.requirements(tool).cloned().collect();
+            let constraints = applicable(tool, Some(Kind::Direct), &declared);
+            assert_eq!(
+                assess(Some(version), &constraints).0,
+                expected,
+                "{parent:?} {child:?}"
+            );
+        }
     }
 }

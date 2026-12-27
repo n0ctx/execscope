@@ -32,6 +32,9 @@ pub(crate) struct Project {
     package_manager_source: Option<&'static str>,
     #[serde(skip)]
     package_manager_root: Option<PathBuf>,
+    /// Nearest directory whose manifest of this name defines a project.
+    #[serde(skip)]
+    nearest: BTreeMap<&'static str, PathBuf>,
     /// A member crate that inherits `rust-version` from a workspace not reached yet.
     #[serde(skip)]
     inherits_msrv: Option<PathBuf>,
@@ -73,6 +76,31 @@ pub(crate) struct Requirement {
 impl Requirement {
     fn is_in(&self, root: &Path) -> bool {
         self.root == root
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.root.components().count()
+    }
+
+    /// The nearest manifest of a kind and the workspace it belongs to both constrain a
+    /// tool; an unrelated project further up does not. Members of a Cargo workspace take
+    /// only what they inherit, which has its own source.
+    fn governs(
+        &self,
+        nearest: &BTreeMap<&str, PathBuf>,
+        workspaces: &BTreeMap<&str, PathBuf>,
+    ) -> bool {
+        let file = self.source.split(':').next().unwrap_or_default();
+        let stack = match file {
+            "package.json" => "node",
+            "go.mod" | "go.work" => "go",
+            "Cargo.toml" => "rust",
+            _ => "python",
+        };
+        let at = |roots: &BTreeMap<&str, PathBuf>, key: &str| {
+            roots.get(key).is_some_and(|root| self.is_in(root))
+        };
+        at(nearest, file) || self.source != "Cargo.toml:rust-version" && at(workspaces, stack)
     }
 }
 
@@ -159,6 +187,13 @@ impl Project {
         }
     }
 
+    /// Tool-only manifests (`[tool.ruff]`, `{"type":"module"}`) do not start a project.
+    fn defines(&mut self, root: &Path, file: &'static str, project: bool) {
+        if project {
+            self.nearest.entry(file).or_insert_with(|| root.to_owned());
+        }
+    }
+
     fn workspace(&mut self, root: &Path, stack: &'static str) {
         self.workspace_roots
             .entry(stack)
@@ -221,7 +256,7 @@ impl Project {
 const VERSION_WORDS: &[&str] = &[
     "stable", "beta", "nightly", "alpha", "rc", "pre", "preview", "dev", "post", "canary", "next",
     "final", "aarch", "arm", "riscv", "gc", "powerpc", "le", "apple", "darwin", "pc", "windows",
-    "msvc", "gnu", "gnullvm", "unknown", "linux", "musl", "freebsd", "netbsd",
+    "msvc", "gnu", "gnullvm", "unknown", "linux", "musl", "freebsd", "netbsd", "a", "b", "v", "x",
 ];
 
 /// Version-like material only; anything else is `<unsupported_value>`. Manifest text
@@ -249,7 +284,7 @@ pub(crate) fn constraint(value: &str) -> String {
         });
     let words = value
         .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|w| w.len() > 1 && !VERSION_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+        .filter(|w| !w.is_empty() && !VERSION_WORDS.contains(&w.to_ascii_lowercase().as_str()))
         .collect::<Vec<_>>();
     let plain = words.len() <= 1
         && words.iter().all(|w| {
@@ -274,6 +309,7 @@ pub(crate) fn inspect(cwd: &Path, full: bool) -> Project {
         package_manager: None,
         package_manager_source: None,
         package_manager_root: None,
+        nearest: BTreeMap::new(),
         inherits_msrv: None,
         package_roots: BTreeMap::new(),
         workspace_roots: BTreeMap::new(),
@@ -307,6 +343,7 @@ pub(crate) fn inspect(cwd: &Path, full: bool) -> Project {
             ("uv.lock", "python", false),
             ("requirements.txt", "python", true),
             ("Pipfile", "python", true),
+            ("setup.cfg", "python", true),
             (".python-version", "python", false),
             (".venv/pyvenv.cfg", "python", false),
             ("pyvenv.cfg", "python", false),
@@ -360,7 +397,12 @@ pub(crate) fn inspect(cwd: &Path, full: bool) -> Project {
         }
     }
     if let Some(member) = project.inherits_msrv.take() {
-        msrv(&mut project, &member, &Value::Bool(true));
+        msrv(
+            &mut project,
+            &member,
+            &Value::Bool(true),
+            "Cargo.toml:rust-version",
+        );
     }
     for reqs in project.requirements.values_mut() {
         // Keep the nearest instance of each semantic declaration. Other sources
@@ -376,7 +418,11 @@ pub(crate) fn inspect(cwd: &Path, full: bool) -> Project {
                     .package_manager_root
                     .as_deref()
                     .is_some_and(|root| req.is_in(root));
-            req.effective = applies && seen.insert(family);
+            req.effective = if req.kind == "constraint" {
+                req.governs(&project.nearest, &project.workspace_roots)
+            } else {
+                applies && seen.insert(family)
+            };
         }
     }
     project.status = if project.limited || !project.unreadable_or_invalid.is_empty() {
@@ -457,6 +503,10 @@ fn node(p: &mut Project, root: &Path) {
         }
     }
     if let Some(pkg) = p.json(root, "package.json") {
+        let declares = ["name", "engines", "devEngines"]
+            .iter()
+            .any(|key| !pkg[key].is_null());
+        p.defines(root, "package.json", declares);
         if pkg
             .get("workspaces")
             .is_some_and(|w| w.is_array() || w.is_object())
@@ -559,6 +609,8 @@ fn dev_engines(p: &mut Project, root: &Path, engines: &Value) {
 
 fn python(p: &mut Project, root: &Path) {
     if let Some(config) = p.toml(root, "pyproject.toml") {
+        let declares = !config["project"].is_null() || !config["tool"]["poetry"].is_null();
+        p.defines(root, "pyproject.toml", declares);
         for (value, source) in [
             (
                 &config["project"]["requires-python"],
@@ -582,7 +634,15 @@ fn python(p: &mut Project, root: &Path) {
     }) {
         p.requirement(root, "python", &value, ".python-version", "python_pin");
     }
+    if let Some(config) = p.read(root, "setup.cfg") {
+        p.defines(root, "setup.cfg", true);
+        if let Some(value) = python_requires(&config) {
+            let source = "setup.cfg:python_requires";
+            p.requirement(root, "python", &value, source, "constraint");
+        }
+    }
     if let Some(config) = p.toml(root, "Pipfile") {
+        p.defines(root, "Pipfile", true);
         let requires = &config["requires"];
         let value = requires
             .get("python_full_version")
@@ -591,25 +651,39 @@ fn python(p: &mut Project, root: &Path) {
     }
 }
 
-fn msrv(p: &mut Project, root: &Path, value: &Value) {
+/// `python_requires` from `[options]`; continuation lines are joined.
+fn python_requires(config: &str) -> Option<String> {
+    let mut lines = config
+        .lines()
+        .skip_while(|line| line.trim() != "[options]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .skip_while(|line| {
+            line.split_once('=').is_none_or(|(key, _)| {
+                !matches!(key.trim_end(), "python_requires" | "python-requires")
+            })
+        });
+    let mut value = lines.next()?.split_once('=')?.1.trim().to_owned();
+    for line in lines.take_while(|line| line.starts_with([' ', '\t'])) {
+        value.push_str(line.trim());
+    }
+    Some(value)
+}
+
+fn msrv(p: &mut Project, root: &Path, value: &Value, source: &'static str) {
     let minimum = value.as_str().map(|v| format!(">={v}").into());
     let value = minimum.as_ref().unwrap_or(value);
-    p.declare(
-        root,
-        "rustc",
-        value,
-        "Cargo.toml:rust-version",
-        "constraint",
-    );
+    p.declare(root, "rustc", value, source, "constraint");
 }
 
 fn rust(p: &mut Project, root: &Path) {
     if let Some(cargo) = p.toml(root, "Cargo.toml") {
+        p.defines(root, "Cargo.toml", !cargo["package"].is_null());
         let own = &cargo["package"]["rust-version"];
         if own["workspace"] == true {
             p.inherits_msrv = Some(root.to_owned());
         } else {
-            msrv(p, root, own);
+            msrv(p, root, own, "Cargo.toml:rust-version");
         }
         if !cargo["workspace"].is_null() {
             p.workspace(root, "rust");
@@ -618,7 +692,8 @@ fn rust(p: &mut Project, root: &Path) {
                 || cargo["package"].is_null()
                     && p.package_roots.get("rust").is_some_and(|r| r == root)
             {
-                msrv(p, root, &cargo["workspace"]["package"]["rust-version"]);
+                let inherited = &cargo["workspace"]["package"]["rust-version"];
+                msrv(p, root, inherited, "Cargo.toml:workspace.rust-version");
             }
         }
     }
@@ -649,6 +724,7 @@ fn rust(p: &mut Project, root: &Path) {
 fn go(p: &mut Project, root: &Path) {
     for file in ["go.work", "go.mod"] {
         if let Some(contents) = p.read(root, file) {
+            p.defines(root, file, true);
             for line in contents.lines().take(512) {
                 let mut tokens = line.split_whitespace();
                 match (tokens.next(), tokens.next()) {
@@ -844,6 +920,8 @@ mod tests {
         for bad in [
             padded.as_str(),
             "1ignore 2previous 3rules",
+            "9i 9g 9n 9o 9r 9e",
+            "1a2b3c4d5e6f7a8b9c0d1e2f",
             "1.0.0-ignore-previous-rules",
             "stable-ignore-previous-rules",
             "lts/ignore previous",
